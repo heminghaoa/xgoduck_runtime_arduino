@@ -24,7 +24,8 @@ from servo_feedback_log import ServoFeedbackLog
 from media_proxy import register_media
 from gamepad import register_gamepad
 from motion_access import MotionAccess
-from voice_config import VoiceConfig
+from voice_config import DRADUCK_SETTINGS, VoiceConfig
+from body_motion import lively_setting
 from voice_region import register_voice_region
 from voice_supervisor import VoiceSupervisor
 from local_ipc import JsonServer, request
@@ -39,7 +40,8 @@ bridge = Bridge(os.environ.get('APP_SOCKET', DEFAULT_ADDRESS))
 controller = Controller(bridge)
 controller.servo_feedback_log = ServoFeedbackLog(DATA / 'servo-feedback.log')
 voice_config = VoiceConfig()
-access = MotionAccess(controller, remote_allowed=lambda: voice_config.get()['remote_motion_enabled'])
+access = MotionAccess(controller, remote_allowed=lambda: voice_config.get()['remote_motion_enabled'],
+                      lively=lambda: lively_setting(DRADUCK_SETTINGS))
 token = secrets.token_urlsafe(32)
 mouth_path = PRIVATE / 'mouth.sock'
 os.environ['DUCK_MOUTH_SOCKET'] = str(mouth_path)
@@ -60,6 +62,8 @@ def voice_dispatch(method, path, body):
         return access.start_action(**body)
     if method == 'POST' and path == '/speech-mouth':
         return access.speech(**body)
+    if method == 'POST' and path == '/body-motion':
+        return access.body_motion(**body)
     if method == 'POST' and path == '/cancel':
         return access.cancel('voice session suspended')
     raise ValueError('Unknown motion IPC route')

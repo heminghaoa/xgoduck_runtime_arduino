@@ -62,6 +62,13 @@ class DuckThing(Thing):
                          p('head3', '左右转头 yaw，±0.5 rad', required=False),
                          p('head4', '头部侧倾 roll，±0.5 rad', required=False)],
                         lambda a: self.action(kind='head', head=[a['head'+str(i)].get_value() for i in range(1, 5)], duration=1))
+        # DRADUCK: the motion library played on the duck at 50 Hz (body_motion.py). Short texts: packet budget.
+        self.add_method('State', '持续头部状态listen/think/talk/idle_breathe；off回中。聊天结束2秒后自动停',
+                        [p('name', '状态名', ValueType.STRING)],
+                        lambda a: self.body('state', a['name'].get_value()))
+        self.add_method('Motion', '头部动作播放一次：happy/sad/surprised/curious/emo_shy/agree/shake_no/tilt/idle_*；'
+                        '站着不走时才动，不发声', [p('name', '动作名', ValueType.STRING)],
+                        lambda a: self.body('play', a['name'].get_value()))
         self.add_method('SetMouth', '设置嘴部开合角度', [p('degrees', '0–30 度')],
                         lambda a: self.action(kind='mouth', mouth=a['degrees'].get_value(), duration=1))
         self.add_method('Pick', '抓取约4秒；若处于坐姿，板端会先起立再抓取', [], lambda _: self.action(kind='pick'))
@@ -129,6 +136,15 @@ class DuckThing(Thing):
         return {'status': 'success', 'execution': result,
                 'message': 'Queued; not started yet. Use GetStatus for completion.' if result.get('status') == 'queued' else
                            'Request accepted. Use GetStatus to check completion; physical success is not evaluated.'}
+
+    def body(self, op, name):
+        result = request(self.port, self.token, '/body-motion',
+                         dict(op=op, name=name, session=self.session, issued_at=self.clock()))
+        if result.get('playing') is False:
+            message = 'Accepted, but not playing now: ' + str(result.get('reason'))
+        else:
+            message = 'Head motion off.' if not result.get('on') else 'Playing on the duck.'
+        return dict(status='success', body_motion=result, message=message)
 
     def forward(self, seconds=None, pace=None):
         pace = 'normal' if pace is None else pace

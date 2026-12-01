@@ -9,6 +9,7 @@ import uuid
 from controller import ACTION_PREPARE_TIMEOUT_S, BRIDGE_RECOVERY_REASON, ROLLER_YAW_LIMIT, ROULADE_S
 from recovery import Recovery
 from speech_mouth import OUTPUT_HZ, SpeechMouthMotion
+from body_motion import BodyMotion
 from motion_feedback import (LEG_IDS, HEAD_IDS, MOUTH_ID, SERVO_IDS,
                              feedback_ready, feedback_problem)
 
@@ -52,7 +53,7 @@ def command_link_ready(status):
 
 
 class MotionAccess:
-    def __init__(self, controller, clock=time.monotonic, remote_allowed=lambda: False):
+    def __init__(self, controller, clock=time.monotonic, remote_allowed=lambda: False, lively=lambda: False):
         self.controller, self.clock = controller, clock
         self.remote_allowed = remote_allowed
         self.remote_sequences = {}
@@ -75,6 +76,8 @@ class MotionAccess:
         self.thread = None
         self.speech_thread = None
         self.speech_mouth = SpeechMouthMotion(controller, command_link_ready, clock)
+        # DRADUCK: the motion library at 50 Hz (body_motion.py); idle life only where lively() says so.
+        self.body = BodyMotion(controller, command_link_ready, clock, lively=lively)
         self.standing_since = None
         self.standing_observed = float('-inf')
 
@@ -157,7 +160,7 @@ class MotionAccess:
         return dict(movement_ready=bool(ready), standing_stable_s=stable,
                     movement_block_reason=reason or ('' if ready else '正在确认站稳，请稍等一秒后重试。'))
 
-    def heartbeat(self, session=None):
+    def heartbeat(self, session=None, chat=None):
         with self.lock:
             if session is not None and (isinstance(session, bool) or not isinstance(session, int) or session <= 0):
                 raise ValueError('invalid voice session')
@@ -169,6 +172,7 @@ class MotionAccess:
             if session != self.voice_session:
                 self.cancel('voice session changed')
                 self.speech_mouth.reset()
+                self.body.session_ended()
                 self.remote_sequences.clear()
                 self.remote_forward_stopped.clear()
                 self.remote_directions.clear()
@@ -176,6 +180,7 @@ class MotionAccess:
                 if session is not None:
                     self.voice_epoch = session
             self.voice_seen = self.clock()
+            self.body.observe_chat(chat if session is not None else None)
         return {'ok': True}
 
     def state(self):
@@ -196,7 +201,7 @@ class MotionAccess:
                         action_feedback_ready={kind: feedback_ready(status, ids) for kind, ids in scopes.items()},
                         head_feedback_ready={f'head{i+1}': feedback_ready(status, (sid,))
                                              for i, sid in enumerate(HEAD_IDS)},
-                        tts_mouth=self.speech_mouth.status(),
+                        tts_mouth=self.speech_mouth.status(), body_motion=self.body.status(),
                         **self.movement_state(status, ongoing=self._locomotion_running()))
 
     def _required_ids(self, kind, payload):
@@ -229,6 +234,8 @@ class MotionAccess:
             result = self.controller.command(**body, source='web')
             if body.get('mouth') is not None and 'ignored' not in result:
                 self.speech_mouth.override(restore=False)
+            if body.get('head') is not None and 'ignored' not in result:
+                self.body.override('head set on the control page')
             return result
 
     def speech(self, session, utterance, sequence, points):
@@ -248,6 +255,7 @@ class MotionAccess:
             self._release_cockpit()
             self._stop_gamepad_travel()
             self.speech_mouth.override('manual mode takeover', restore=previous_mode == mode)
+            self.body.override('manual mode takeover')
             self._retire_remote_directions()
             self.cancel('manual takeover', keep_arm=True)
             return result
@@ -321,6 +329,7 @@ class MotionAccess:
         self.cockpit_deadline = 0.
 
     def _stop_motion(self, reason):
+        self.body.stop(reason)
         self._retire_remote_directions()
         self._release_cockpit()
         self._stop_gamepad_travel()
@@ -409,6 +418,8 @@ class MotionAccess:
                 result = c.command(**pose, source=c.input_source)
                 if axis == 'mouth' and 'ignored' not in result:
                     self.speech_mouth.override('explicit action owns mouth', restore=False)
+                if axis == 'head' and 'ignored' not in result:
+                    self.body.override('head preset in the cockpit')
                 return result
             payload = {'twist': [0.] * 3, 'head': [0.] * 4, 'mouth': 0.}
             if kind == 'stand':
@@ -614,6 +625,7 @@ class MotionAccess:
             raise ValueError(movement['movement_block_reason'])
         c = self.controller
         head = self._head_targets(payload)
+        self.body.override('Duck.SetHead')
         web_time = c.web_time
         c.command(head=head, source=c.input_source)
         c.web_time = web_time
@@ -770,6 +782,8 @@ class MotionAccess:
             raise ValueError('鸭子正在准备动作，请稍等。')
         if kind in ('mouth', *COCKPIT_ACTIONS):
             self.speech_mouth.override('explicit action owns mouth')
+        if kind == 'head':
+            self.body.override('Duck.SetHead')
         action = None
         if kind == 'stand':
             c._stop_pick_locked()
@@ -937,6 +951,28 @@ class MotionAccess:
             if self.speech_mouth.deadline:
                 self._tick_speech_locked(self.controller.status())
 
+    def body_motion(self, op, name=None, session=None, issued_at=None):
+        """Duck.State / Duck.Motion from the voice process: a request, never a lease on the legs."""
+        with self.lock:
+            if (isinstance(session, bool) or not isinstance(session, int)
+                    or session != self.voice_session or self.clock() - self.voice_seen > .8):
+                raise ValueError('voice session ended or heartbeat is stale')
+            if issued_at is not None and (
+                    isinstance(issued_at, bool) or not isinstance(issued_at, (int, float))
+                    or not math.isfinite(issued_at) or not 0 <= issued_at <= self.clock()
+                    or self.clock() - issued_at > 1.):
+                raise ValueError('Motion request expired.')
+            return self.body.command(op, name)
+
+    def tick_body(self):
+        with self.lock:
+            busy = bool(self.pending or (self._action_running() and self.action['kind'] != 'mouth')
+                        or (self.cockpit_driver and self.clock() < self.cockpit_deadline))
+            speech = self.speech_mouth
+            mouth_free = (not speech.deadline and speech.applied is None
+                          and not (self._action_running() and self.action['kind'] == 'mouth'))
+            self.body.tick(busy=busy, mouth_free=mouth_free)
+
     @staticmethod
     def _model_active(status, kind):
         if kind in ('sit', 'stand'):
@@ -974,6 +1010,7 @@ class MotionAccess:
                 elif self.clock() >= self.calibration_pose_deadline:
                     self.web_mode('shadow')
             status = self.controller.status()
+            self.body.observe(status)
             if status.get('imu_ok') is False:
                 self._retire_remote_directions()
             self._interrupt_obstructed_forward(status)
@@ -1062,6 +1099,13 @@ class MotionAccess:
             deadline = time.monotonic()
             while not self.stop_event.is_set():
                 try:
+                    # Before the speech mouth: a beak the motion holds open is closed before speech takes it.
+                    self.tick_body()
+                except Exception as exc:
+                    print('[body-motion]', exc, flush=True)
+                    with self.lock:
+                        self.body.fail('body motion failed')
+                try:
                     self.tick_speech()
                 except Exception as exc:
                     print('[speech-mouth]', exc, flush=True)
@@ -1088,3 +1132,4 @@ class MotionAccess:
         with self.lock:
             self._release_cockpit()
             self.speech_mouth.reset()
+            self.body.fail('app stopped')

@@ -341,7 +341,10 @@ class Runtime:
                 try:
                     session_id = (self.app._duck_session if self.app is not None and ready
                                   and not getattr(self.app, '_closing', False) else None)
-                    await asyncio.to_thread(request, self.motion_port, self.token, '/heartbeat', {'session': session_id}, .3)
+                    # DRADUCK: the chat state lets the head motion know when a conversation has ended.
+                    chat = getattr(self.app, 'state', None) if session_id is not None else None
+                    await asyncio.to_thread(request, self.motion_port, self.token, '/heartbeat',
+                                            {'session': session_id, 'chat': chat}, .3)
                 except (OSError, ValueError):
                     pass
                 parent = os.environ.get('DUCK_PARENT_PID')
