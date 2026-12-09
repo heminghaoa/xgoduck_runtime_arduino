@@ -1078,6 +1078,7 @@ const D=[
 ['View the midpoint reference for this joint','查看这个关节的中位参考图','この関節の中心の参考図を見る'],
 ['Setting current position as midpoint','正在将当前位置设为中位','いまの位置を中心に設定しています'],
 ['Current position set as midpoint. Voltage and 2 A overcurrent protection verified.','当前位置已设为中位，电压保护和 2 A 过流保护已开启。','いまの位置を中心に設定し、電圧保護と 2 A の過電流保護を確認しました。'],
+['Current position set as midpoint. Voltage and 2 A overcurrent protection verified. {gains}','当前位置已设为中位，电压保护和 2 A 过流保护已开启。{gains}','いまの位置を中心に設定し、電圧保護と 2 A の過電流保護を確認しました。{gains}'],
 ['Midpoint command sent for the current position. Torque remains off.','已发送将当前位置设为中位的指令，舵机保持卸力。','いまの位置を中心にするコマンドを送りました。サーボは脱力したままです。'],
 ['{value} (out of 0–4095)','{value}（超出 0–4095）','{value}（0–4095 の範囲外）'],
 ['Usage help','使用帮助','使い方'],
