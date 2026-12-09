@@ -118,11 +118,12 @@ class MediaBench(legacy.Bench):
                     sources['duck'] = ROOT / 'python/assets/speaker-test.wav'
                     if warning:
                         language = settings['language']
-                        sources['low-battery'] = ROOT / f'python/assets/low-battery-{language}.wav'
-                        # DRADUCK: Japanese for every duck that is not set to Chinese (the maker has cn/en only).
-                        japanese = ROOT / 'python/assets/low-battery-ja.wav'
-                        if language != 'cn' and japanese.is_file():
-                            sources['low-battery'] = japanese
+                        for cue in ('low-battery', 'charge-reminder'):
+                            sources[cue] = ROOT / f'python/assets/{cue}-{language}.wav'
+                            # DRADUCK: Japanese for every duck that is not set to Chinese (the maker has cn/en only).
+                            japanese = ROOT / f'python/assets/{cue}-ja.wav'
+                            if language != 'cn' and japanese.is_file():
+                                sources[cue] = japanese
                     path = sources.get(source)
                     if source in DUCK_CALL_SOURCES:
                         rate = 24000
@@ -154,8 +155,9 @@ class MediaBench(legacy.Bench):
             self.gate.release(token)
             raise
 
-    def play_battery_warning(self):
-        proc = self.audio_start('playing', source='low-battery', warning=True)
+    def play_battery_warning(self, reminder=False):
+        cue = 'charge-reminder' if reminder else 'low-battery'
+        proc = self.audio_start('playing', source=cue, warning=True)
         try:
             if proc.wait(timeout=9) != 0:
                 raise ValueError('Low battery announcement playback failed.')

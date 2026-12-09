@@ -143,6 +143,9 @@ def application_type(base, runtime):
             # Runtime reopens the session. A preset region keeps its wake phrase.
             return 'Language set to: ' + ('zh-CN' if code == 'cn' else 'en-US')
 
+        def apply_aec_enabled(self, enable):
+            return super().mcp_set_aec(enable)
+
         def mcp_set_aec(self, enable):
             result = super().mcp_set_aec(enable)
             runtime.config.update({'enable_aec': self.aec_enabled})

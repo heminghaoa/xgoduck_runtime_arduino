@@ -41,6 +41,19 @@ COOLDOWN_SEC = 1.5
 MAX_SCORING_AGE = .5
 
 
+def _import_wake_neon():
+    try:
+        from libs import wake_neon
+        return wake_neon
+    except ImportError:
+        vendor_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        if (os.path.isfile(os.path.join(vendor_root, "libs", "wake_neon", "__init__.py"))
+                and vendor_root not in sys.path):
+            sys.path.append(vendor_root)
+        from libs import wake_neon
+        return wake_neon
+
+
 class SpeechGate:
     """Did somebody speak in the last two seconds? (DRADUCK, 2026-11-25)
 
@@ -103,7 +116,7 @@ class WakeWordManager:
                  on_audio=None, input_transform=None, input_scale=None, stride_duration=None,
                  cooldown_sec=None, input_channels=1, input_latency=.32, shared_input=False,
                  detection_context=None, *, threshold_for_context=None, confirm_windows=1,
-                 speech_rise_db=None, speech_frames=4):
+                 speech_rise_db=None, speech_frames=4, backend=None):
         """
         Args:
             on_wakeup: 检测到唤醒词后的回调
@@ -124,12 +137,23 @@ class WakeWordManager:
                 说出的唤醒词会让相邻窗口连续高分；背景噪声常只让单个窗口冲高。
             speech_rise_db: 可选。启用人声能量门限 (SpeechGate)：最近 2 秒内至少 speech_frames 个
                 80ms 帧的 300–3000Hz 能量高出底噪这么多 dB 才允许触发。默认 None（不启用，原行为）。
+            backend: 推理后端: None(默认 'onnx' 兼容测试), 'auto'(优先纯C NEON并自动回退ONNX),
+                'neon'(仅纯C NEON), 'onnx'(仅 ONNX Runtime)。
         """
         self._on_wakeup = on_wakeup
         self._on_ready = on_ready
         self._model_path = model_path or MODEL_PATH
         self._threshold = threshold if threshold is not None else THRESHOLD
         self._device = device
+        if backend is None:
+            self._backend_pref = "onnx"
+        else:
+            pref = str(backend).strip().lower()
+            if pref == "auto":
+                pref = os.environ.get("XIAOZHI_WAKE_BACKEND", "auto").strip().lower()
+            if pref not in ("auto", "neon", "onnx"):
+                raise ValueError("backend must be 'auto', 'neon', or 'onnx'")
+            self._backend_pref = pref
         if type(input_channels) is not int or input_channels not in (1, 2):
             raise ValueError('input_channels must be 1 or 2')
         if (isinstance(input_latency, bool) or not isinstance(input_latency, (int, float))
@@ -138,7 +162,7 @@ class WakeWordManager:
         self._input_channels, self._input_latency = input_channels, input_latency
         self._capture_stats = dict(callbacks=0, input_overflows=0, queue_drops=0,
                                    stale_blocks=0, catchup_blocks=0, discontinuities=0,
-                                   input_latency_ms=None)
+                                   input_latency_ms=None, backend=None)
         self._shared_input = shared_input
         self._detection_context = detection_context
         self._threshold_for_context = threshold_for_context
@@ -168,17 +192,43 @@ class WakeWordManager:
         self._running = False
         self._thread = None
         self._model = None
-        self._available = all(os.path.exists(p) for p in (self._model_path, MEL_ONNX, EMBEDDING_ONNX))
+        self._neon_engine = None
+        self._active_backend = None
+        self._pending_mel_step = None
+        self._neon_ready = self._check_neon_assets()
+        self._max_embeds_per_step = 2 if (self._shared_input and self._neon_ready) else None
+        onnx_ready = all(os.path.exists(p) for p in (self._model_path, MEL_ONNX, EMBEDDING_ONNX))
+        if self._backend_pref == "neon":
+            self._available = self._neon_ready
+        elif self._backend_pref == "auto":
+            self._available = self._neon_ready or onnx_ready
+        else:
+            self._available = onnx_ready
 
         if self._available:
-            print(f"[WakeWord] 模型文件就绪: {self._model_path}", flush=True)
-            print(f"[WakeWord] 预处理模型就绪: {MEL_ONNX}, {EMBEDDING_ONNX}", flush=True)
+            if self._neon_ready:
+                print(f"[WakeWord] 纯C NEON模型文件就绪: {self._model_path}", flush=True)
+            else:
+                print(f"[WakeWord] 模型文件就绪: {self._model_path}", flush=True)
+                print(f"[WakeWord] 预处理模型就绪: {MEL_ONNX}, {EMBEDDING_ONNX}", flush=True)
         else:
             print(
                 f"[WakeWord] 模型文件缺失: classifier={self._model_path} "
                 f"mel={MEL_ONNX} embedding={EMBEDDING_ONNX}",
                 flush=True,
             )
+
+    def _check_neon_assets(self) -> bool:
+        if self._backend_pref not in ("auto", "neon") or self._input_scale != 1.:
+            return False
+        try:
+            wn = _import_wake_neon()
+            return bool(
+                wn.default_frontend_path().is_file()
+                and wn.classifier_bin_for_model(self._model_path).is_file()
+            )
+        except Exception:
+            return False
 
     def is_available(self) -> bool:
         """检查唤醒词功能是否可用"""
@@ -219,11 +269,60 @@ class WakeWordManager:
     def cleanup(self):
         """释放资源"""
         self.stop()
+        if self._neon_engine is not None:
+            try:
+                self._neon_engine.close()
+            except Exception:
+                pass
+            self._neon_engine = None
+        self._active_backend = None
+        self._capture_stats["backend"] = None
         self._model = None
         print("[WakeWord] 资源已释放", flush=True)
 
     def _load_model(self):
-        """加载 inference.py 所需的三个 ONNX 模型"""
+        """优先加载纯 C NEON 引擎（xiaoya / hey_ducky），其余模型自动回退 ONNX Runtime。"""
+        if self._neon_engine is not None:
+            try:
+                self._neon_engine.close()
+            except Exception:
+                pass
+            self._neon_engine = None
+        self._active_backend = None
+        self._capture_stats["backend"] = None
+
+        if self._backend_pref in ("auto", "neon") and self._input_scale == 1.:
+            try:
+                wn = _import_wake_neon()
+                fe_bin = wn.default_frontend_path()
+                cls_bin = wn.classifier_bin_for_model(self._model_path)
+                if fe_bin.is_file() and cls_bin.is_file():
+                    engine = wn.NeonWakeEngine(self._model_path, frontend_path=fe_bin)
+                    self._neon_engine = engine
+                    self._active_backend = "wake_neon"
+                    self._capture_stats["backend"] = "wake_neon"
+                    self._model = {"backend": "wake_neon", "engine": engine}
+                    if self._embedding_cache is not None:
+                        self._embedding_cache.clear()
+                        self._embedding_cache_hits = self._embedding_cache_misses = 0
+                    print(
+                        f"[WakeWord] 纯C NEON模型加载成功: {cls_bin.name} "
+                        f"(neon={engine.has_neon}, mode={engine.mode})",
+                        flush=True,
+                    )
+                    return True
+                if self._backend_pref == "neon":
+                    print(f"[WakeWord] 纯C NEON模型权重缺失: {cls_bin}", flush=True)
+                    return False
+            except Exception as e:
+                if self._backend_pref == "neon":
+                    print(f"[WakeWord] 纯C NEON模型加载失败: {e}", flush=True)
+                    return False
+                print(f"[WakeWord] 纯C NEON不可用，自动回退 ONNX Runtime: {e}", flush=True)
+        elif self._backend_pref == "neon":
+            print(f"[WakeWord] 纯C NEON仅支持 input_scale=1 模型 (当前={self._input_scale:g})", flush=True)
+            return False
+
         try:
             import onnxruntime as ort
 
@@ -244,6 +343,8 @@ class WakeWordManager:
                 "cls_session": cls_session,
                 "cls_input": cls_session.get_inputs()[0].name,
             }
+            self._active_backend = "onnxruntime"
+            self._capture_stats["backend"] = "onnxruntime"
             if self._embedding_cache is not None:
                 self._embedding_cache.clear()
                 self._embedding_cache_hits = self._embedding_cache_misses = 0
@@ -257,6 +358,13 @@ class WakeWordManager:
 
     def _compute_mel(self, audio: np.ndarray) -> np.ndarray:
         """16 kHz float capture → this classifier's training amplitude range → mel."""
+        step = self._pending_mel_step
+        self._pending_mel_step = None
+        if self._neon_engine is not None:
+            if step is not None:
+                return self._neon_engine.mel_step80(step, full_fallback=audio)
+            return self._neon_engine.mel_full(audio)
+
         if audio.ndim == 1:
             audio = audio[np.newaxis, :]
         # The matching openWakeWord graph is trained with PCM16 amplitudes,
@@ -290,17 +398,36 @@ class WakeWordManager:
             keys = [window.tobytes() for window in windows]
             missing = {key: window for key, window in zip(keys, windows)
                        if key not in self._embedding_cache}
+            if missing and self._neon_engine is not None:
+                limit = self._max_embeds_per_step
+                if limit is not None and len(missing) > limit:
+                    # Progressive cache warmup: compute at most `limit` newest
+                    # missing windows per 80 ms step (~44 ms max) so returning
+                    # from LISTENING/catchup never starves PortAudio callbacks.
+                    self._embedding_cache_hits += len(keys) - len(missing)
+                    self._embedding_cache_misses += limit
+                    for key, window in list(missing.items())[-limit:]:
+                        self._embedding_cache[key] = self._neon_engine.embed_window(window)
+                    while len(self._embedding_cache) > 32:
+                        self._embedding_cache.pop(next(iter(self._embedding_cache)))
+                    return np.zeros((0, 96), dtype=np.float32)
             self._embedding_cache_hits += len(keys) - len(missing)
             self._embedding_cache_misses += len(missing)
             if missing:
-                batch = np.stack(list(missing.values()))[..., np.newaxis].astype(np.float32)
-                out = self._model['emb_session'].run(None, {self._model['emb_input']: batch})[0]
-                for key, embedding in zip(missing, out.squeeze(axis=(1, 2))):
-                    self._embedding_cache[key] = embedding.copy()
+                if self._neon_engine is not None:
+                    for key, window in missing.items():
+                        self._embedding_cache[key] = self._neon_engine.embed_window(window)
+                else:
+                    batch = np.stack(list(missing.values()))[..., np.newaxis].astype(np.float32)
+                    out = self._model['emb_session'].run(None, {self._model['emb_input']: batch})[0]
+                    for key, embedding in zip(missing, out.squeeze(axis=(1, 2))):
+                        self._embedding_cache[key] = embedding.copy()
             embeddings = np.stack([self._embedding_cache[key] for key in keys])
             while len(self._embedding_cache) > 32:
                 self._embedding_cache.pop(next(iter(self._embedding_cache)))
             return embeddings
+        if self._neon_engine is not None:
+            return np.stack([self._neon_engine.embed_window(w) for w in windows], axis=0)
         emb_out = self._model["emb_session"].run(
             None,
             {self._model["emb_input"]: windows[..., np.newaxis].astype(np.float32)},
@@ -314,6 +441,8 @@ class WakeWordManager:
         if embeddings.shape[0] < MIN_EMBEDDINGS:
             return 0.0
         emb_sequence = embeddings[-MIN_EMBEDDINGS:, :]
+        if self._neon_engine is not None:
+            return float(self._neon_engine.classify(emb_sequence))
         emb_input_arr = emb_sequence[np.newaxis, :, :].astype(np.float32)
         outputs = self._model["cls_session"].run(None, {self._model["cls_input"]: emb_input_arr})
         return float(outputs[0][0, 0])
@@ -363,7 +492,8 @@ class WakeWordManager:
                 f"[WakeWord] 监听参数: threshold={self._threshold} confirm_windows={self._confirm_windows} "
                 f"speech_gate={'off' if self._speech_gate is None else 'on'} "
                 f"sample_rate={SAMPLE_RATE} window={CLIP_DURATION:.1f}s "
-                f"stride={self._stride_duration:g}s input_scale={self._input_scale:g}",
+                f"stride={self._stride_duration:g}s input_scale={self._input_scale:g} "
+                f"backend={self._active_backend}",
                 flush=True,
             )
 
@@ -395,11 +525,16 @@ class WakeWordManager:
 
                 ring = np.zeros(CLIP_SAMPLES, dtype=np.float32)
                 filled_samples = 0  # 已写入 ring 的真实音频样本数（warmup 防止零数据误触发）
+                mel_synced = False
 
                 for new_audio, reset, fresh in self._capture_chunks(audio_queue):
                     if reset:
                         ring.fill(0)
                         filled_samples = 0
+                        mel_synced = False
+                        self._pending_mel_step = None
+                        if self._neon_engine is not None:
+                            self._neon_engine.reset_mel()
                         if gate is not None:
                             gate.reset()
                     if gate is not None:
@@ -412,6 +547,7 @@ class WakeWordManager:
                     if len(new_audio) >= CLIP_SAMPLES:
                         ring = new_audio[-CLIP_SAMPLES:]
                         filled_samples = CLIP_SAMPLES
+                        mel_synced = False
                     else:
                         ring = np.concatenate([ring[len(new_audio):], new_audio])
                         filled_samples = min(CLIP_SAMPLES, filled_samples + len(new_audio))
@@ -428,17 +564,37 @@ class WakeWordManager:
                             )
                         continue
 
-                    if not fresh:
+                    can_step = (
+                        self._neon_engine is not None
+                        and mel_synced
+                        and not reset
+                        and len(new_audio) == 1280
+                        and self._input_scale == 1.
+                    )
+                    context = self._detection_context() if (fresh and self._detection_context) else None
+                    skip_score = (not fresh) or (self._detection_context is not None and context is None)
+                    if skip_score:
+                        if fresh:
+                            over = 0             # DRADUCK: not listening, so no run of high windows carries over
+                        # Keep the C incremental mel buffer bit-exact with ring (0.44 ms/step)
+                        # across catchup/LISTENING skips so resuming never triggers a 16-window cache miss.
+                        if can_step:
+                            self._neon_engine.mel_step80(new_audio, full_fallback=ring)
+                        else:
+                            mel_synced = False
                         continue
-                    context = self._detection_context() if self._detection_context else None
-                    if self._detection_context is not None and context is None:
-                        over = 0
-                        continue
+
                     threshold = self._threshold
                     if context is not None and self._threshold_for_context is not None:
                         threshold = self._threshold_for_context(context, threshold)
+                    self._pending_mel_step = new_audio if can_step else None
                     inference_start = time.perf_counter()
-                    score = self._predict(ring)
+                    try:
+                        score = self._predict(ring)
+                    finally:
+                        self._pending_mel_step = None
+                    if self._neon_engine is not None and self._input_scale == 1.:
+                        mel_synced = True
                     inference_ms = (time.perf_counter() - inference_start) * 1000
                     if not self._running:
                         break
@@ -504,6 +660,7 @@ class WakeWordManager:
         except Exception as e:
             print(f"[WakeWord] 监听异常: {e}", flush=True)
         finally:
+            self._pending_mel_step = None
             self._feed_queue = None
             self._running = False
             print("[WakeWord] 监听线程退出", flush=True)
