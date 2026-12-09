@@ -39,7 +39,7 @@ class LanguageLayerTest(unittest.TestCase):
     def test_pages_load_the_current_layer(self):
         for page in ('calibrate.html', 'gamepad.html', 'index.html', 'mobile.html', 'servo.html'):
             with self.subTest(page=page):
-                self.assertIn('<script src="i18n.js?v=8"></script>', (ROOT / 'assets' / page).read_text())
+                self.assertIn('<script src="i18n.js?v=9"></script>', (ROOT / 'assets' / page).read_text())
 
 
 if __name__ == '__main__':
